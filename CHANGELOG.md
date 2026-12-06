@@ -1,5 +1,6 @@
 ## Unreleased
 
+- `apply --iso` on HLG (`arib-std-b67`) input generates photon noise on the HLG curve (av1-grain `TransferFunction::HLG`) instead of BT.1886.
 - Drop the FFmpeg libraries (`ffmpeg-the-third`): grav1synth now runs the `ffmpeg`/`ffprobe`
   executables instead. Building needs no FFmpeg headers or libclang. Video packets go to
   ffmpeg as NUT, so timestamps, B-frame dts, extradata and the other streams, chapters and

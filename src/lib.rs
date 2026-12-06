@@ -519,10 +519,10 @@ pub fn apply(opts: &ApplyOptions, launcher: &dyn Launcher) -> Result<ApplyReport
                     iso_setting: noise.iso,
                     width: info.width as u32,
                     height: info.height as u32,
-                    transfer_function: if info.color_transfer == "smpte2084" {
-                        TransferFunction::SMPTE2084
-                    } else {
-                        TransferFunction::BT1886
+                    transfer_function: match info.color_transfer.as_str() {
+                        "smpte2084" => TransferFunction::SMPTE2084,
+                        "arib-std-b67" => TransferFunction::HLG,
+                        _ => TransferFunction::BT1886,
                     },
                     chroma_grain: noise.chroma,
                     full_range: info.color_range == "pc",
