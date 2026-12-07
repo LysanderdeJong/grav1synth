@@ -55,3 +55,6 @@ lto = "thin"
 [profile.relwithdebug]
 inherits = "release"
 debug = "full"
+
+[lints.cargo]
+unused_dependencies = "deny"
