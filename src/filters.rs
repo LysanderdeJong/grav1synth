@@ -764,6 +764,24 @@ mod tests {
         assert_eq!(planes(&chain.apply(frame, bd).unwrap()), planes(&expected));
     }
 
+    /// shot-encoder #438: 56x32 -> 32x16 Lanczos3 tripped video-resize's coefficient-sum
+    /// `debug_assert` (dead error feedback in its dither). The vendored copy is fixed.
+    #[test]
+    fn crop_then_uneven_resize_builds_exact_filters() {
+        let chain =
+            FilterChain::new("crop:top=4,left=2,right=6;resize:width=32,height=16,alg=lanczos")
+                .unwrap();
+        let bd8 = NonZeroU8::new(8).unwrap();
+        let out = chain
+            .apply(patterned::<u8>(Subsampling07::Yuv420, 8, 0), bd8)
+            .unwrap();
+        assert_eq!((out.y_plane.width(), out.y_plane.height()), (32, 16));
+        let bd10 = NonZeroU8::new(10).unwrap();
+        chain
+            .apply(patterned::<u16>(Subsampling07::Yuv420, 10, 0), bd10)
+            .unwrap();
+    }
+
     #[test]
     fn new_rejects_filter_without_colon_separator() {
         assert_new_error_contains("crop", "Invalid filter syntax in \"crop\"");

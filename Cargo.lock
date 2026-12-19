@@ -1148,8 +1148,6 @@ checksum = "06b99be99e91ea12170d453a6547324ef2df3fcd79aaf336f5b1fff88ac89d84"
 [[package]]
 name = "video-resize"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "515bceaab47b40b7aa586eb15e854ae498bd29826d60cd7e4eab1aba726fdac4"
 dependencies = [
  "anyhow",
  "num-traits",

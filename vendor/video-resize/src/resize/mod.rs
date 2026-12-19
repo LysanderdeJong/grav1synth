@@ -300,11 +300,10 @@ fn matrix_to_filter(m: &[f64], input_width: NonZeroUsize) -> FilterContext {
                 let coeff_f32 = coeff_expected_f32 as f32;
                 let coeff_i16 = coeff_expected_i16.round() as i16;
 
-                #[allow(clippy::unnecessary_cast)]
-                {
-                    f32_err = coeff_expected_f32 as f64 - coeff_expected_f32;
-                    i16_err = coeff_expected_i16 as f64 - coeff_expected_i16;
-                }
+                // Error feedback: the rounding error of the stored value, as zimg does
+                // (grav1synth vendored fix, shot-encoder #438).
+                f32_err = f64::from(coeff_f32) - coeff_expected_f32;
+                i16_err = f64::from(coeff_i16) - coeff_expected_i16;
 
                 if coeff_i16.abs() > i16_greatest {
                     i16_greatest = coeff_i16;
