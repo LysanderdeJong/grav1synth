@@ -617,13 +617,12 @@ pub fn modify_av1_grain(
     let reader = PacketReader::open(launcher, input, info)?;
     let timing = reader.timing(info.has_b_frames);
     let mut remuxer = Remuxer::start(launcher, input, output, info, &timing)?;
-    let mut parser = BitstreamParser::with_grain(grain);
+    let mut parser = BitstreamParser::with_grain(grain)
+        .with_clock(FrameClock::new(info.time_base, info.r_frame_rate));
     let mut extradata = None;
-    let mut clock = FrameClock::new(info.time_base, info.r_frame_rate);
     for packet in reader {
         let mut packet = packet?;
-        let packet_ts = clock.grain_ts(packet.pts.unwrap_or_default());
-        packet.data = parser.modify_packet(&packet.data, packet_ts)?;
+        packet.data = parser.modify_packet_at(&packet.data, packet.pts.unwrap_or_default())?;
         let extradata = extradata
             .get_or_insert_with(|| av1c_with_sequence_header(&info.extradata, &packet.data));
         remuxer.write(info, extradata, &packet)?;
