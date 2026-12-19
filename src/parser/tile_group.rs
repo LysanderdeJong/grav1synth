@@ -90,6 +90,7 @@ mod tests {
             big_ref_order_hint: Default::default(),
             big_ref_valid: Default::default(),
             big_order_hints: Default::default(),
+            last_shown: None,
             grain_headers: Vec::new(),
         }
     }

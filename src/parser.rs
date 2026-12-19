@@ -34,6 +34,9 @@ pub struct BitstreamParser<const WRITE: bool> {
     big_ref_order_hint: [u64; NUM_REF_FRAMES],
     big_ref_valid: [bool; NUM_REF_FRAMES],
     big_order_hints: [u64; RefType::Last as usize + REFS_PER_FRAME],
+    /// Order hint and grain time of the frame shown last, to place hidden frames in display
+    /// time (#439).
+    last_shown: Option<(u64, u64)>,
     grain_headers: Vec<FilmGrainHeader>,
 }
 
@@ -52,6 +55,7 @@ impl<const WRITE: bool> Default for BitstreamParser<WRITE> {
             big_ref_order_hint: Default::default(),
             big_ref_valid: Default::default(),
             big_order_hints: Default::default(),
+            last_shown: None,
             grain_headers: Vec::new(),
         }
     }
@@ -292,6 +296,7 @@ impl<const WRITE: bool> BitstreamParser<WRITE> {
             big_ref_order_hint: self.big_ref_order_hint,
             big_ref_valid: self.big_ref_valid,
             big_order_hints: self.big_order_hints,
+            last_shown: self.last_shown,
             ..BitstreamParser::default()
         };
         let mut input = data;

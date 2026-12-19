@@ -191,8 +191,12 @@ impl<const WRITE: bool> BitstreamParser<WRITE> {
             } else {
                 let (input, show_existing_frame) = trace_bool(input, ctx, "show_existing_frame")?;
                 if show_existing_frame {
-                    let (input, _frame_to_show_map_idx) =
+                    let (input, frame_to_show_map_idx) =
                         trace_take_u8(input, ctx, 3, "frame_to_show_map_idx")?;
+                    self.last_shown = Some((
+                        self.big_ref_order_hint[usize::from(frame_to_show_map_idx)],
+                        packet_ts,
+                    ));
                     let input = if let Some(id_len) = id_len {
                         let (input, _display_frame_id) =
                             trace_take_u64(input, ctx, id_len, "display_frame_id")?;
@@ -301,6 +305,19 @@ impl<const WRITE: bool> BitstreamParser<WRITE> {
             };
             let (input, order_hint) =
                 trace_take_u64(input, ctx, sequence_header.order_hint_bits, "order_hint")?;
+            // The segment follows the frame's display time. A hidden frame travels in an earlier
+            // packet and is shown later via show_existing_frame, which copies these grain params.
+            let grain_ts = if show_frame {
+                self.last_shown = Some((order_hint, packet_ts));
+                packet_ts
+            } else {
+                display_ts(
+                    self.last_shown,
+                    order_hint,
+                    packet_ts,
+                    sequence_header.order_hint_bits,
+                )
+            };
             let (input, primary_ref_frame) = if frame_type.is_intra() || error_resilient_mode {
                 (input, PRIMARY_REF_NONE)
             } else {
@@ -618,9 +635,9 @@ impl<const WRITE: bool> BitstreamParser<WRITE> {
                         .incoming_grain_header
                         .as_mut()
                         .and_then(|segments| {
-                            let mut segment = segments.iter_mut().find(|seg| {
-                                seg.start_time <= packet_ts && packet_ts < seg.end_time
-                            });
+                            let mut segment = segments
+                                .iter_mut()
+                                .find(|seg| seg.start_time <= grain_ts && grain_ts < seg.end_time);
                             if let Some(segment) = segment.as_mut() {
                                 segment.grain_params.grain_seed = segment
                                     .grain_params
@@ -1715,6 +1732,29 @@ fn skip_mode_params<'a, 'b>(
     Ok((input, ()))
 }
 
+/// Grain time of a hidden frame with `order_hint`, carried in the packet at `packet_ts`: the
+/// frame shown last (order hint, time) plus its display distance times this packet's frame
+/// interval. Falls back to `packet_ts` without order hints or a previous shown frame.
+// ponytail: assumes a constant frame interval between the last shown frame and the hidden
+// one; VFR streams can be off by the interval change.
+fn display_ts(
+    last_shown: Option<(u64, u64)>,
+    order_hint: u64,
+    packet_ts: u64,
+    order_hint_bits: usize,
+) -> u64 {
+    let Some((shown_hint, shown_ts)) = last_shown else {
+        return packet_ts;
+    };
+    let dist = get_relative_dist(order_hint as i64, shown_hint as i64, order_hint_bits);
+    match (u64::try_from(dist), packet_ts.checked_sub(shown_ts)) {
+        (Ok(dist), Some(interval)) if dist > 0 && interval > 0 => {
+            shown_ts.saturating_add(dist.saturating_mul(interval))
+        }
+        _ => packet_ts,
+    }
+}
+
 /// Computes wrapped signed distance between two order hints.
 ///
 /// This matches AV1 modular arithmetic for picture order comparison.
@@ -2007,12 +2047,12 @@ mod tests {
     use super::{
         Dimensions, FrameType, REFS_PER_FRAME, WARPEDMODEL_PREC_BITS, cdef_params,
         compute_image_size, decode_signed_subexp_with_ref, decode_subexp,
-        decode_unsigned_subexp_with_ref, delta_lf_params, delta_q_params, frame_reference_mode,
-        frame_size, frame_size_with_refs, get_qindex, get_relative_dist, global_motion_params,
-        initialize_prev_gm_params, inverse_recenter, loop_filter_params, lr_params,
-        quantization_params, read_delta_q, read_interpolation_filter, read_tx_mode, render_size,
-        seg_feature_active_idx, segmentation_params, skip_mode_params, superres_params,
-        temporal_point_info, tile_info, tile_log2,
+        decode_unsigned_subexp_with_ref, delta_lf_params, delta_q_params, display_ts,
+        frame_reference_mode, frame_size, frame_size_with_refs, get_qindex, get_relative_dist,
+        global_motion_params, initialize_prev_gm_params, inverse_recenter, loop_filter_params,
+        lr_params, quantization_params, read_delta_q, read_interpolation_filter, read_tx_mode,
+        render_size, seg_feature_active_idx, segmentation_params, skip_mode_params,
+        superres_params, temporal_point_info, tile_info, tile_log2,
     };
 
     fn test_ctx(input: BitInput) -> TraceCtx {
@@ -3568,6 +3608,20 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    /// #439: a hidden frame is timed by its display distance from the frame shown last.
+    #[test]
+    fn display_ts_places_hidden_frames_in_display_time() {
+        // Shown frame 0 at 0, packet of frame 1 at 10: hidden ARF 16 displays at 160.
+        assert_eq!(display_ts(Some((0, 0)), 16, 10, 7), 160);
+        // Order hints wrap: shown 120, hidden 8 is 16 frames later (7 bits).
+        assert_eq!(display_ts(Some((120, 1200)), 8, 1210, 7), 1360);
+        // No previous shown frame, no order hints, or a frame at or before it: packet time.
+        assert_eq!(display_ts(None, 16, 10, 7), 10);
+        assert_eq!(display_ts(Some((0, 0)), 16, 10, 0), 10);
+        assert_eq!(display_ts(Some((5, 50)), 5, 60, 7), 60);
+        assert_eq!(display_ts(Some((5, 50)), 16, 50, 7), 50);
+    }
+
     // Group 22: get_relative_dist
     // -----------------------------------------------------------------------
 
@@ -3973,6 +4027,7 @@ mod tests {
             big_ref_order_hint: Default::default(),
             big_ref_valid: Default::default(),
             big_order_hints: Default::default(),
+            last_shown: None,
             grain_headers: Vec::new(),
         }
     }
