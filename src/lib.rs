@@ -277,16 +277,18 @@ pub fn analyze(opts: &AnalyzeOptions, launcher: &dyn Launcher) -> Result<Analyze
     let frame_rate = source_reader.get_video_details().frame_rate;
     let source_bd = source_reader.get_video_details().bit_depth;
     let denoised_bd = denoised_reader.get_video_details().bit_depth;
-    let can_preconvert_to_u8 = filters.as_ref().is_none_or(FilterChain::is_crop_only);
-    let differ_source_bd = if can_preconvert_to_u8 { 8 } else { source_bd };
-    let differ_denoised_bd = if can_preconvert_to_u8 { 8 } else { denoised_bd };
+    // Only 8-bit pairs take the 8-bit fast path: av1-grain estimates from 10-bit samples, and
+    // rounding a 10-bit source to 8 bits first biases faint grain (shot-encoder #428).
+    let can_preconvert_to_u8 = source_bd == 8
+        && denoised_bd == 8
+        && filters.as_ref().is_none_or(FilterChain::is_crop_only);
     let mut differ = DiffGenerator::new(
         num_rational::Rational64::new(
             i64::from(*frame_rate.numer()),
             i64::from(*frame_rate.denom()),
         ),
-        differ_source_bd,
-        differ_denoised_bd,
+        source_bd,
+        denoised_bd,
     );
     if let Some(shot_starts) = &opts.shot_starts {
         differ.set_boundaries(shot_starts.clone());
