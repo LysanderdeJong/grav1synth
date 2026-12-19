@@ -591,8 +591,6 @@ impl RawFrames {
     }
 }
 
-/// Chroma plane size for `sampling` at `width`×`height`.
-#[must_use]
 /// The part of each frame [`RawFrames`] keeps: `width`x`height` pixels from (`left`, `top`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CropWindow {
@@ -602,6 +600,8 @@ pub struct CropWindow {
     pub height: usize,
 }
 
+/// Chroma plane size for `sampling` at `width`×`height`.
+#[must_use]
 pub fn chroma_size(sampling: ChromaSubsampling, width: usize, height: usize) -> (usize, usize) {
     match sampling {
         ChromaSubsampling::Yuv420 => (width.div_ceil(2), height.div_ceil(2)),

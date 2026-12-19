@@ -57,9 +57,6 @@ impl FilterChain {
                             arg => bail!("Unrecognized crop arg \"{arg}\""),
                         }
                     }
-                    if [top, bottom, left, right].iter().any(|side| side % 2 != 0) {
-                        bail!("Crop dimensions must be a multiple of 2");
-                    }
                     parsed.push(Filter::Crop {
                         top,
                         bottom,
@@ -171,6 +168,9 @@ impl FilterChain {
                 Filter::Resize { width, height, .. } => {
                     if width.get() % ss_x != 0 || height.get() % ss_y != 0 {
                         bail!("Resize dimensions must be a multiple of the chroma subsampling");
+                    }
+                    if width.get() < 4 || height.get() < 4 {
+                        bail!("Resize dimensions must be at least 4 pixels");
                     }
                     Ok((width.get(), height.get()))
                 }
@@ -680,9 +680,10 @@ mod tests {
     #[test]
     fn each_crop_is_checked_before_the_chain_sums_them() {
         // Two odd crops sum to an even one; each must still be rejected.
-        assert_new_error_contains("crop:top=1;crop:top=1", "multiple of 2");
         let huge = usize::MAX - 1;
         for chain in [
+            "crop:top=1;crop:top=1".to_owned(),
+            "crop:top=2;resize:width=2,height=2".to_owned(),
             format!("crop:top={huge};crop:top=4"),
             format!("crop:top={huge},bottom=4"),
             "crop:top=64;resize:width=32,height=32".to_owned(),

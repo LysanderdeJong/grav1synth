@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = "1.0.55"
 arrayvec = "0.7.2"
-av1-grain = { git = "https://github.com/LysanderdeJong/av1-grain.git", rev = "fd974a7b6e2ce362fbc7f2868ff8330907e50524" }
+av1-grain = { git = "https://github.com/LysanderdeJong/av1-grain.git", rev = "98334286ff55b5e2aadac14cb34add64afea09b5" }
 bit = "0.1.1"
 bitvec = "1.0.1"
 clap = { version = "4.0.2", features = ["derive"] }
