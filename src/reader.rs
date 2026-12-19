@@ -1,5 +1,10 @@
 use std::{num::NonZeroUsize, path::Path};
 
+use crate::{
+    filters::{FilterChain, cropped_size},
+    profile::{self, MetricId},
+    tools::{CropWindow, Launcher, MediaInfo, RawFrames, chroma_size, probe},
+};
 use anyhow::Result;
 use av1_grain::v_frame::{
     chroma::ChromaSubsampling,
@@ -9,13 +14,6 @@ use av1_grain::v_frame::{
 };
 use num_rational::Rational32;
 use rayon::scope;
-use video_resize::CropDimensions;
-
-use crate::{
-    filters::cropped_size,
-    profile::{self, MetricId},
-    tools::{Launcher, MediaInfo, RawFrames, chroma_size, probe},
-};
 
 /// Decoded frames of a file's video stream, read from `ffmpeg -f rawvideo`.
 pub struct BitstreamReader {
@@ -71,27 +69,39 @@ impl BitstreamReader {
     /// # Errors
     /// Returns probe errors, unsupported pixel formats, and ffmpeg start failures.
     pub fn open<P: AsRef<Path>>(launcher: &dyn Launcher, input: P) -> Result<Self> {
-        Self::open_cropped(launcher, input, None)
+        Self::open_filtered(launcher, input, None)
     }
 
-    /// [`Self::open`], with ffmpeg cropping `crop` off every frame: the frames and
-    /// [`Self::get_video_details`] have the cropped size.
+    /// [`Self::open`], after checking `filters` against the source size. A crop-only chain runs
+    /// in ffmpeg: the frames and [`Self::get_video_details`] have the cropped size. Any other
+    /// chain is left for the caller to apply.
     ///
     /// # Errors
-    /// Returns probe errors, invalid crops, unsupported pixel formats, and ffmpeg start failures.
-    pub fn open_cropped<P: AsRef<Path>>(
+    /// Returns probe errors, invalid filters, unsupported pixel formats, and ffmpeg start
+    /// failures.
+    pub fn open_filtered<P: AsRef<Path>>(
         launcher: &dyn Launcher,
         input: P,
-        crop: Option<CropDimensions>,
+        filters: Option<&FilterChain>,
     ) -> Result<Self> {
         let info = probe(launcher, input.as_ref())?;
         let (bit_depth, chroma_sampling) = info.pixel_layout()?;
-        let (width, height) = match crop {
-            Some(crop) => cropped_size(info.width, info.height, crop)?,
-            None => (info.width, info.height),
-        };
-        let offset = crop.map(|crop| (crop.left, crop.top));
-        let frames = RawFrames::open(launcher, input.as_ref(), &info, (width, height), offset)?;
+        if let Some(chain) = filters {
+            chain.validate(info.width, info.height, chroma_sampling)?;
+        }
+        let crop = filters
+            .and_then(FilterChain::as_crop)
+            .map(|crop| {
+                cropped_size(info.width, info.height, crop).map(|(width, height)| CropWindow {
+                    left: crop.left,
+                    top: crop.top,
+                    width,
+                    height,
+                })
+            })
+            .transpose()?;
+        let (width, height) = crop.map_or((info.width, info.height), |c| (c.width, c.height));
+        let frames = RawFrames::open(launcher, input.as_ref(), &info, crop)?;
         Ok(Self {
             frames,
             video_details: VideoDetails {
@@ -310,8 +320,12 @@ mod tests {
     /// ffmpeg's crop gives the native crop's pixels, on a real 4:2:0 clip (needs ffmpeg).
     #[test]
     fn decoder_crop_matches_the_native_crop() {
-        use super::{BitstreamReader, CropDimensions, Frame};
-        use crate::{filters::crop_frame, tools::StdLauncher};
+        use super::{BitstreamReader, Frame};
+        use crate::{
+            filters::{FilterChain, crop_frame},
+            tools::StdLauncher,
+        };
+        use video_resize::CropDimensions;
         let clip = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/media/hevc_cfr8.denoised.mkv"
@@ -326,7 +340,9 @@ mod tests {
             eprintln!("skipped: ffmpeg/ffprobe not available");
             return;
         };
-        let mut cropped = BitstreamReader::open_cropped(&StdLauncher, clip, Some(crop)).unwrap();
+        // Two crops that sum to `crop`: the decoder gets their sum.
+        let chain = FilterChain::new("crop:top=2,left=10;crop:bottom=6,right=4").unwrap();
+        let mut cropped = BitstreamReader::open_filtered(&StdLauncher, clip, Some(&chain)).unwrap();
         assert_eq!(
             (
                 cropped.get_video_details().width,

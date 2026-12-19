@@ -274,18 +274,15 @@ pub fn analyze(opts: &AnalyzeOptions, launcher: &dyn Launcher) -> Result<Analyze
 
     // A crop-only chain runs in the source's ffmpeg: no full frame crosses the pipe and no copy
     // follows (shot-encoder #432).
-    let decoder_crop = filters.as_ref().and_then(FilterChain::as_crop);
-    let filters = filters.filter(|_| decoder_crop.is_none());
-    let source_reader = BitstreamReader::open_cropped(launcher, &opts.source, decoder_crop)?;
+    let source_reader = BitstreamReader::open_filtered(launcher, &opts.source, filters.as_ref())?;
+    let filters = filters.filter(|chain| chain.as_crop().is_none());
     let denoised_reader = BitstreamReader::open(launcher, &opts.denoised)?;
     let frame_rate = source_reader.get_video_details().frame_rate;
     let source_bd = source_reader.get_video_details().bit_depth;
     let denoised_bd = denoised_reader.get_video_details().bit_depth;
     // Only 8-bit pairs take the 8-bit fast path: av1-grain estimates from 10-bit samples, and
     // rounding a 10-bit source to 8 bits first biases faint grain (shot-encoder #428).
-    let can_preconvert_to_u8 = source_bd == 8
-        && denoised_bd == 8
-        && filters.as_ref().is_none_or(FilterChain::is_crop_only);
+    let can_preconvert_to_u8 = source_bd == 8 && denoised_bd == 8 && filters.is_none();
     let mut differ = DiffGenerator::new(
         num_rational::Rational64::new(
             i64::from(*frame_rate.numer()),
@@ -816,7 +813,7 @@ fn diff_frame_pairs<T: Pixel + Pixel05 + Send + 'static, U: Pixel + Pixel05 + Se
             });
             if let Some(f) = filters.as_ref() {
                 frame = profile::time(profile::MetricId::SourceFilter, || {
-                    frame.map(|opt| opt.map(|source_frame| f.apply(source_frame, source_bd)))
+                    frame.and_then(|opt| opt.map(|source| f.apply(source, source_bd)).transpose())
                 });
             }
             let should_stop = !matches!(frame, Ok(Some(_)));
@@ -907,7 +904,7 @@ fn diff_frame_pairs_preconverted_u8(
             });
             if let Some(f) = filters.as_ref() {
                 frame = profile::time(profile::MetricId::SourceFilter, || {
-                    frame.map(|opt| opt.map(|source_frame| f.apply(source_frame, filter_bd)))
+                    frame.and_then(|opt| opt.map(|source| f.apply(source, filter_bd)).transpose())
                 });
             }
             let should_stop = !matches!(frame, Ok(Some(_)));

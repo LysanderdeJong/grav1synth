@@ -57,6 +57,9 @@ impl FilterChain {
                             arg => bail!("Unrecognized crop arg \"{arg}\""),
                         }
                     }
+                    if [top, bottom, left, right].iter().any(|side| side % 2 != 0) {
+                        bail!("Crop dimensions must be a multiple of 2");
+                    }
                     parsed.push(Filter::Crop {
                         top,
                         bottom,
@@ -117,20 +120,65 @@ impl FilterChain {
         Ok(Self { filters: parsed })
     }
 
-    pub fn apply<T: Pixel + Pixel05>(&self, frame: Frame<T>, source_bd: NonZeroU8) -> Frame<T> {
+    /// Run every filter on `frame`, in order.
+    ///
+    /// # Errors
+    /// Returns an error when a filter does not fit the frame it gets.
+    pub fn apply<T: Pixel + Pixel05>(
+        &self,
+        frame: Frame<T>,
+        source_bd: NonZeroU8,
+    ) -> Result<Frame<T>> {
         self.filters
             .iter()
-            .fold(frame, |prev, f| f.apply(&prev, source_bd))
+            .try_fold(frame, |prev, f| f.apply(&prev, source_bd))
     }
 
-    #[must_use]
-    pub fn is_crop_only(&self) -> bool {
+    /// Check every filter against the size the filters before it leave, starting from a
+    /// `width`x`height` source, and return the final size. Run before decoding, so a bad chain
+    /// fails up front instead of on the first frame.
+    ///
+    /// # Errors
+    /// Returns an error for a crop that leaves less than 4 pixels (or overflows), or a resize
+    /// to a size the chroma subsampling cannot split.
+    pub fn validate(
+        &self,
+        width: usize,
+        height: usize,
+        subsampling: Subsampling07,
+    ) -> Result<(usize, usize)> {
+        let (ss_x, ss_y) = subsampling.subsample_ratio().map_or((1, 1), |(x, y)| {
+            (usize::from(x.get()), usize::from(y.get()))
+        });
         self.filters
             .iter()
-            .all(|filter| matches!(filter, Filter::Crop { .. }))
+            .try_fold((width, height), |(width, height), filter| match *filter {
+                Filter::Crop {
+                    top,
+                    bottom,
+                    left,
+                    right,
+                } => cropped_size(
+                    width,
+                    height,
+                    CropDimensions {
+                        top,
+                        bottom,
+                        left,
+                        right,
+                    },
+                ),
+                Filter::Resize { width, height, .. } => {
+                    if width.get() % ss_x != 0 || height.get() % ss_y != 0 {
+                        bail!("Resize dimensions must be a multiple of the chroma subsampling");
+                    }
+                    Ok((width.get(), height.get()))
+                }
+            })
     }
 
-    /// The whole chain as one crop, when it holds only crops: the decoder can apply it.
+    /// The whole chain as one crop, when it holds only crops: the decoder can apply it. Call
+    /// after [`Self::validate`]; a sum that overflows gives `None`.
     #[must_use]
     pub fn as_crop(&self) -> Option<CropDimensions> {
         self.filters.iter().try_fold(
@@ -147,10 +195,10 @@ impl FilterChain {
                     left,
                     right,
                 } => Some(CropDimensions {
-                    top: sum.top + top,
-                    bottom: sum.bottom + bottom,
-                    left: sum.left + left,
-                    right: sum.right + right,
+                    top: sum.top.checked_add(top)?,
+                    bottom: sum.bottom.checked_add(bottom)?,
+                    left: sum.left.checked_add(left)?,
+                    right: sum.right.checked_add(right)?,
                 }),
                 Filter::Resize { .. } => None,
             },
@@ -173,7 +221,11 @@ enum Filter {
 }
 
 impl Filter {
-    pub fn apply<T: Pixel + Pixel05>(&self, frame: &Frame<T>, source_bd: NonZeroU8) -> Frame<T> {
+    pub fn apply<T: Pixel + Pixel05>(
+        &self,
+        frame: &Frame<T>,
+        source_bd: NonZeroU8,
+    ) -> Result<Frame<T>> {
         match *self {
             Filter::Crop {
                 top,
@@ -188,8 +240,7 @@ impl Filter {
                     left,
                     right,
                 },
-            )
-            .unwrap(),
+            ),
             Filter::Resize { width, height, alg } => match alg {
                 "hermite" => resize_frame::<T, BicubicHermite>(
                     frame,
@@ -241,12 +292,14 @@ pub fn cropped_size(
     if [top, bottom, left, right].iter().any(|side| side % 2 != 0) {
         bail!("Crop dimensions must be a multiple of 2");
     }
-    let new_width = width
-        .checked_sub(left + right)
+    let new_width = left
+        .checked_add(right)
+        .and_then(|sides| width.checked_sub(sides))
         .filter(|&w| w >= 4)
         .ok_or_else(|| anyhow!("Resulting width must be at least 4 pixels"))?;
-    let new_height = height
-        .checked_sub(top + bottom)
+    let new_height = top
+        .checked_add(bottom)
+        .and_then(|sides| height.checked_sub(sides))
         .filter(|&h| h >= 4)
         .ok_or_else(|| anyhow!("Resulting height must be at least 4 pixels"))?;
     Ok((new_width, new_height))
@@ -310,14 +363,14 @@ fn resize_frame<T, F>(
     frame: &Frame<T>,
     dimensions: ResizeDimensions,
     source_bd: NonZeroU8,
-) -> Frame<T>
+) -> Result<Frame<T>>
 where
     T: Pixel + Pixel05,
     F: ResizeAlgorithm,
 {
-    let converted = frame_to_05(frame, source_bd.get()).unwrap();
-    let resized = resize::<T, F>(&converted, dimensions, source_bd).unwrap();
-    frame_from_05(&resized, source_bd.get()).unwrap()
+    let converted = frame_to_05(frame, source_bd.get())?;
+    let resized = resize::<T, F>(&converted, dimensions, source_bd)?;
+    frame_from_05(&resized, source_bd.get())
 }
 
 fn subsampling_to_05(subsampling: Subsampling07) -> Subsampling05 {
@@ -539,7 +592,7 @@ mod tests {
 
     #[test]
     fn new_parses_crop_filter_args() {
-        let chain = FilterChain::new("crop:top=1,bottom=2,left=3,right=4").unwrap();
+        let chain = FilterChain::new("crop:top=2,bottom=4,left=6,right=8").unwrap();
         assert_eq!(chain.filters.len(), 1);
 
         match &chain.filters[0] {
@@ -549,10 +602,10 @@ mod tests {
                 left,
                 right,
             } => {
-                assert_eq!(*top, 1);
-                assert_eq!(*bottom, 2);
-                assert_eq!(*left, 3);
-                assert_eq!(*right, 4);
+                assert_eq!(*top, 2);
+                assert_eq!(*bottom, 4);
+                assert_eq!(*left, 6);
+                assert_eq!(*right, 8);
             }
             Filter::Resize { .. } => panic!("expected crop filter"),
         }
@@ -622,6 +675,92 @@ mod tests {
             }
             Filter::Crop { .. } => panic!("expected resize filter"),
         }
+    }
+
+    #[test]
+    fn each_crop_is_checked_before_the_chain_sums_them() {
+        // Two odd crops sum to an even one; each must still be rejected.
+        assert_new_error_contains("crop:top=1;crop:top=1", "multiple of 2");
+        let huge = usize::MAX - 1;
+        for chain in [
+            format!("crop:top={huge};crop:top=4"),
+            format!("crop:top={huge},bottom=4"),
+            "crop:top=64;resize:width=32,height=32".to_owned(),
+            "resize:width=31,height=32".to_owned(),
+        ] {
+            let parsed = FilterChain::new(&chain).unwrap();
+            assert!(
+                parsed.validate(64, 64, Subsampling07::Yuv420).is_err(),
+                "{chain}"
+            );
+        }
+        let chain =
+            FilterChain::new("crop:top=2,left=4;crop:bottom=6;resize:width=32,height=16").unwrap();
+        assert_eq!(
+            chain.validate(64, 64, Subsampling07::Yuv420).unwrap(),
+            (32, 16)
+        );
+    }
+
+    #[test]
+    fn a_crop_that_does_not_fit_errors_instead_of_panicking() {
+        let bd = NonZeroU8::new(8).unwrap();
+        let chain = FilterChain::new("crop:top=64;resize:width=32,height=32").unwrap();
+        assert!(
+            chain
+                .apply(patterned::<u8>(Subsampling07::Yuv420, 8, 0), bd)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn chained_crops_match_cropping_in_sequence() {
+        let first = CropDimensions {
+            top: 2,
+            bottom: 0,
+            left: 4,
+            right: 0,
+        };
+        let second = CropDimensions {
+            top: 0,
+            bottom: 6,
+            left: 0,
+            right: 8,
+        };
+        let frame = patterned::<u16>(Subsampling07::Yuv420, 10, 0);
+        let expected = crop_via_05(&crop_via_05(&frame, first), second);
+        let chain = FilterChain::new("crop:top=2,left=4;crop:bottom=6,right=8").unwrap();
+        let bd = NonZeroU8::new(10).unwrap();
+        assert_eq!(
+            planes(&chain.apply(frame.clone(), bd).unwrap()),
+            planes(&expected)
+        );
+        let sum = chain.as_crop().unwrap();
+        assert_eq!(planes(&crop_frame(&frame, sum).unwrap()), planes(&expected));
+    }
+
+    #[test]
+    fn crop_then_resize_matches_the_old_crop() {
+        use video_resize::algorithms::Lanczos3;
+        let bd = NonZeroU8::new(10).unwrap();
+        let frame = patterned::<u16>(Subsampling07::Yuv420, 10, 0);
+        let crop = CropDimensions {
+            top: 2,
+            bottom: 2,
+            left: 8,
+            right: 8,
+        };
+        let target = ResizeDimensions {
+            width: NonZeroUsize::new(24).unwrap(),
+            height: NonZeroUsize::new(16).unwrap(),
+        };
+        let expected =
+            resize_frame::<u16, Lanczos3>(&crop_via_05(&frame, crop), target, bd).unwrap();
+        let chain = FilterChain::new(
+            "crop:top=2,bottom=2,left=8,right=8;resize:width=24,height=16,alg=lanczos",
+        )
+        .unwrap();
+        assert_eq!(planes(&chain.apply(frame, bd).unwrap()), planes(&expected));
     }
 
     #[test]
@@ -798,12 +937,12 @@ mod tests {
             if bit_depth == 8 {
                 let frame = build_frame_07::<u8>(width, height, bit_depth);
                 let expected = flat_pixels_07(&frame);
-                let actual = flat_pixels_07(&chain.apply(frame, source_bd));
+                let actual = flat_pixels_07(&chain.apply(frame, source_bd).unwrap());
                 assert_eq!(actual, expected, "u8 round-trip {width}x{height}");
             } else {
                 let frame = build_frame_07::<u16>(width, height, bit_depth);
                 let expected = flat_pixels_07(&frame);
-                let actual = flat_pixels_07(&chain.apply(frame, source_bd));
+                let actual = flat_pixels_07(&chain.apply(frame, source_bd).unwrap());
                 assert_eq!(actual, expected, "u16 round-trip {width}x{height}");
             }
         }
@@ -822,7 +961,7 @@ mod tests {
             };
             if is_u8 {
                 let frame = build_frame_07::<u8>(64, 64, bit_depth);
-                let shimmed = flat_pixels_07(&chain.apply(frame, source_bd));
+                let shimmed = flat_pixels_07(&chain.apply(frame, source_bd).unwrap());
                 let oracle_source = build_frame_05::<u8>(64, 64, bit_depth);
                 let oracle =
                     video_resize::resize::<u8, Lanczos3>(&oracle_source, target, source_bd)
@@ -830,7 +969,7 @@ mod tests {
                 assert_eq!(shimmed, flat_pixels_05(&oracle), "u8 resize parity");
             } else {
                 let frame = build_frame_07::<u16>(64, 64, bit_depth);
-                let shimmed = flat_pixels_07(&chain.apply(frame, source_bd));
+                let shimmed = flat_pixels_07(&chain.apply(frame, source_bd).unwrap());
                 let oracle_source = build_frame_05::<u16>(64, 64, bit_depth);
                 let oracle =
                     video_resize::resize::<u16, Lanczos3>(&oracle_source, target, source_bd)
