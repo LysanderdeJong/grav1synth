@@ -129,6 +129,33 @@ impl FilterChain {
             .iter()
             .all(|filter| matches!(filter, Filter::Crop { .. }))
     }
+
+    /// The whole chain as one crop, when it holds only crops: the decoder can apply it.
+    #[must_use]
+    pub fn as_crop(&self) -> Option<CropDimensions> {
+        self.filters.iter().try_fold(
+            CropDimensions {
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 0,
+            },
+            |sum, filter| match *filter {
+                Filter::Crop {
+                    top,
+                    bottom,
+                    left,
+                    right,
+                } => Some(CropDimensions {
+                    top: sum.top + top,
+                    bottom: sum.bottom + bottom,
+                    left: sum.left + left,
+                    right: sum.right + right,
+                }),
+                Filter::Resize { .. } => None,
+            },
+        )
+    }
 }
 
 enum Filter {
@@ -195,10 +222,16 @@ impl Filter {
     }
 }
 
-/// Crops by copying the kept part of each plane's rows: the pixels `video_resize::crop`
-/// returns, without converting the frame to v_frame 0.5 and back. That round trip cost 50 ms
-/// per 4K frame and capped analysis at about 12 fps (shot-encoder #432).
-fn crop_frame<T: Pixel>(frame: &Frame<T>, dimensions: CropDimensions) -> Result<Frame<T>> {
+/// The size left after cropping `dimensions` off a `width`x`height` frame. Sides must be even,
+/// so 4:2:0 chroma crops on whole samples, and at least 4 pixels must remain each way.
+///
+/// # Errors
+/// Returns an error for odd sides or a crop that leaves less than 4 pixels.
+pub fn cropped_size(
+    width: usize,
+    height: usize,
+    dimensions: CropDimensions,
+) -> Result<(usize, usize)> {
     let CropDimensions {
         top,
         bottom,
@@ -208,7 +241,6 @@ fn crop_frame<T: Pixel>(frame: &Frame<T>, dimensions: CropDimensions) -> Result<
     if [top, bottom, left, right].iter().any(|side| side % 2 != 0) {
         bail!("Crop dimensions must be a multiple of 2");
     }
-    let (width, height) = (frame.y_plane.width(), frame.y_plane.height());
     let new_width = width
         .checked_sub(left + right)
         .filter(|&w| w >= 4)
@@ -217,6 +249,19 @@ fn crop_frame<T: Pixel>(frame: &Frame<T>, dimensions: CropDimensions) -> Result<
         .checked_sub(top + bottom)
         .filter(|&h| h >= 4)
         .ok_or_else(|| anyhow!("Resulting height must be at least 4 pixels"))?;
+    Ok((new_width, new_height))
+}
+
+/// Crops by copying the kept part of each plane's rows: the pixels `video_resize::crop`
+/// returns, without converting the frame to v_frame 0.5 and back. That round trip cost 50 ms
+/// per 4K frame and capped analysis at about 12 fps (shot-encoder #432).
+pub(crate) fn crop_frame<T: Pixel>(
+    frame: &Frame<T>,
+    dimensions: CropDimensions,
+) -> Result<Frame<T>> {
+    let CropDimensions { top, left, .. } = dimensions;
+    let (new_width, new_height) =
+        cropped_size(frame.y_plane.width(), frame.y_plane.height(), dimensions)?;
     let mut output: Frame<T> = FrameBuilder07::new(
         new_width,
         new_height,

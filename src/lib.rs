@@ -272,7 +272,11 @@ pub fn analyze(opts: &AnalyzeOptions, launcher: &dyn Launcher) -> Result<Analyze
         ProgressBar::hidden()
     };
 
-    let source_reader = BitstreamReader::open(launcher, &opts.source)?;
+    // A crop-only chain runs in the source's ffmpeg: no full frame crosses the pipe and no copy
+    // follows (shot-encoder #432).
+    let decoder_crop = filters.as_ref().and_then(FilterChain::as_crop);
+    let filters = filters.filter(|_| decoder_crop.is_none());
+    let source_reader = BitstreamReader::open_cropped(launcher, &opts.source, decoder_crop)?;
     let denoised_reader = BitstreamReader::open(launcher, &opts.denoised)?;
     let frame_rate = source_reader.get_video_details().frame_rate;
     let source_bd = source_reader.get_video_details().bit_depth;
