@@ -14,7 +14,7 @@ use v_frame_05::{
 use video_resize::algorithms::{
     BicubicCatmullRom, BicubicHermite, BicubicMitchell, Lanczos3, Spline36,
 };
-use video_resize::{CropDimensions, ResizeAlgorithm, ResizeDimensions, crop, resize};
+use video_resize::{CropDimensions, ResizeAlgorithm, ResizeDimensions, resize};
 
 pub struct FilterChain {
     filters: Vec<Filter>,
@@ -161,8 +161,8 @@ impl Filter {
                     left,
                     right,
                 },
-                source_bd,
-            ),
+            )
+            .unwrap(),
             Filter::Resize { width, height, alg } => match alg {
                 "hermite" => resize_frame::<T, BicubicHermite>(
                     frame,
@@ -195,16 +195,68 @@ impl Filter {
     }
 }
 
-/// Runs `video_resize` (which speaks v_frame 0.5) on a v_frame 0.7 frame by
-/// converting across the crate boundary in both directions. Pixel values are
-/// preserved exactly; only the container types change.
-fn crop_frame<T>(frame: &Frame<T>, dimensions: CropDimensions, source_bd: NonZeroU8) -> Frame<T>
-where
-    T: Pixel + Pixel05,
-{
-    let converted = frame_to_05(frame, source_bd.get()).unwrap();
-    let cropped = crop(&converted, dimensions).unwrap();
-    frame_from_05(&cropped, source_bd.get()).unwrap()
+/// Crops by copying the kept part of each plane's rows: the pixels `video_resize::crop`
+/// returns, without converting the frame to v_frame 0.5 and back. That round trip cost 50 ms
+/// per 4K frame and capped analysis at about 12 fps (shot-encoder #432).
+fn crop_frame<T: Pixel>(frame: &Frame<T>, dimensions: CropDimensions) -> Result<Frame<T>> {
+    let CropDimensions {
+        top,
+        bottom,
+        left,
+        right,
+    } = dimensions;
+    if [top, bottom, left, right].iter().any(|side| side % 2 != 0) {
+        bail!("Crop dimensions must be a multiple of 2");
+    }
+    let (width, height) = (frame.y_plane.width(), frame.y_plane.height());
+    let new_width = width
+        .checked_sub(left + right)
+        .filter(|&w| w >= 4)
+        .ok_or_else(|| anyhow!("Resulting width must be at least 4 pixels"))?;
+    let new_height = height
+        .checked_sub(top + bottom)
+        .filter(|&h| h >= 4)
+        .ok_or_else(|| anyhow!("Resulting height must be at least 4 pixels"))?;
+    let mut output: Frame<T> = FrameBuilder07::new(
+        new_width,
+        new_height,
+        frame.subsampling,
+        frame.bit_depth.get(),
+    )
+    .build()
+    .map_err(|error| anyhow!("frame allocation failed: {error}"))?;
+    let (ss_x, ss_y) = frame
+        .subsampling
+        .subsample_ratio()
+        .map_or((1, 1), |(x, y)| {
+            (usize::from(x.get()), usize::from(y.get()))
+        });
+    for (input, output, (sx, sy)) in [
+        (Some(&frame.y_plane), Some(&mut output.y_plane), (1, 1)),
+        (
+            frame.u_plane.as_ref(),
+            output.u_plane.as_mut(),
+            (ss_x, ss_y),
+        ),
+        (
+            frame.v_plane.as_ref(),
+            output.v_plane.as_mut(),
+            (ss_x, ss_y),
+        ),
+    ] {
+        let (Some(input), Some(output)) = (input, output) else {
+            continue;
+        };
+        let (left, top, width) = (left / sx, top / sy, output.width());
+        for (out_row, in_row) in output.rows_mut().zip(input.rows().skip(top)) {
+            out_row.copy_from_slice(
+                in_row
+                    .get(left..left + width)
+                    .ok_or_else(|| anyhow!("crop exceeds the plane"))?,
+            );
+        }
+    }
+    Ok(output)
 }
 
 /// See [`crop_frame`]: resize runs on converted frames so output pixels match
@@ -327,6 +379,101 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The crop before #432: through v_frame 0.5 and `video_resize::crop`.
+    fn crop_via_05<T: Pixel + Pixel05>(frame: &Frame<T>, dimensions: CropDimensions) -> Frame<T> {
+        let bit_depth = frame.bit_depth.get();
+        let converted = frame_to_05(frame, bit_depth).unwrap();
+        let cropped = video_resize::crop(&converted, dimensions).unwrap();
+        frame_from_05(&cropped, bit_depth).unwrap()
+    }
+
+    fn patterned<T: Pixel>(subsampling: Subsampling07, bit_depth: u8, padding: usize) -> Frame<T> {
+        let mut frame: Frame<T> = FrameBuilder07::new(64, 36, subsampling, bit_depth)
+            .luma_padding_left(padding)
+            .luma_padding_right(padding * 2)
+            .luma_padding_top(padding)
+            .luma_padding_bottom(padding)
+            .build()
+            .unwrap();
+        let max = (1u32 << bit_depth) - 1;
+        for p in 0..3 {
+            if let Some(plane) = frame.plane_mut(p) {
+                for (y, row) in plane.rows_mut().enumerate() {
+                    for (x, px) in row.iter_mut().enumerate() {
+                        let v = (x as u32 * 37 + y as u32 * 101 + p as u32 * 53) % (max + 1);
+                        *px = T::try_from(v as u16).ok().unwrap();
+                    }
+                }
+            }
+        }
+        frame
+    }
+
+    fn planes<T: Pixel>(frame: &Frame<T>) -> Vec<Vec<Vec<T>>> {
+        (0..3)
+            .filter_map(|p| frame.plane(p))
+            .map(|plane| plane.rows().map(<[T]>::to_vec).collect())
+            .collect()
+    }
+
+    #[test]
+    fn native_crop_matches_the_video_resize_crop() {
+        let crops = [(0, 0, 0, 0), (2, 4, 6, 8), (10, 0, 0, 12), (0, 8, 14, 0)];
+        for subsampling in [
+            Subsampling07::Yuv420,
+            Subsampling07::Yuv422,
+            Subsampling07::Yuv444,
+            Subsampling07::Monochrome,
+        ] {
+            for padding in [0, 6] {
+                for (top, bottom, left, right) in crops {
+                    let dims = CropDimensions {
+                        top,
+                        bottom,
+                        left,
+                        right,
+                    };
+                    let frame = patterned::<u16>(subsampling, 10, padding);
+                    let native = crop_frame(&frame, dims).unwrap();
+                    assert_eq!(planes(&native), planes(&crop_via_05(&frame, dims)));
+                    assert_eq!(native.bit_depth.get(), 10);
+                    let frame = patterned::<u8>(subsampling, 8, padding);
+                    assert_eq!(
+                        planes(&crop_frame(&frame, dims).unwrap()),
+                        planes(&crop_via_05(&frame, dims)),
+                        "{subsampling:?} pad {padding} crop {top},{bottom},{left},{right}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_crop_rejects_odd_and_oversized_crops() {
+        let frame = patterned::<u16>(Subsampling07::Yuv420, 10, 0);
+        let odd = CropDimensions {
+            top: 1,
+            bottom: 0,
+            left: 0,
+            right: 0,
+        };
+        assert!(crop_frame(&frame, odd).is_err());
+        let wide = CropDimensions {
+            top: 0,
+            bottom: 0,
+            left: 40,
+            right: 22,
+        };
+        assert!(crop_frame(&frame, wide).is_err());
+        let tall = CropDimensions {
+            top: 20,
+            bottom: 20,
+            left: 0,
+            right: 0,
+        };
+        assert!(crop_frame(&frame, tall).is_err());
+    }
 
     fn assert_new_error_contains(filters: &str, expected: &str) {
         let Err(err) = FilterChain::new(filters) else {
