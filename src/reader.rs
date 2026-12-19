@@ -1,5 +1,10 @@
 use std::{num::NonZeroUsize, path::Path};
 
+use crate::{
+    filters::{FilterChain, cropped_size},
+    profile::{self, MetricId},
+    tools::{CropWindow, Launcher, MediaInfo, RawFrames, chroma_size, probe},
+};
 use anyhow::Result;
 use av1_grain::v_frame::{
     chroma::ChromaSubsampling,
@@ -9,11 +14,6 @@ use av1_grain::v_frame::{
 };
 use num_rational::Rational32;
 use rayon::scope;
-
-use crate::{
-    profile::{self, MetricId},
-    tools::{Launcher, MediaInfo, RawFrames, chroma_size, probe},
-};
 
 /// Decoded frames of a file's video stream, read from `ffmpeg -f rawvideo`.
 pub struct BitstreamReader {
@@ -69,14 +69,44 @@ impl BitstreamReader {
     /// # Errors
     /// Returns probe errors, unsupported pixel formats, and ffmpeg start failures.
     pub fn open<P: AsRef<Path>>(launcher: &dyn Launcher, input: P) -> Result<Self> {
+        Self::open_filtered(launcher, input, None)
+    }
+
+    /// [`Self::open`], after checking `filters` against the source size. A crop-only chain runs
+    /// in ffmpeg: the frames and [`Self::get_video_details`] have the cropped size. Any other
+    /// chain is left for the caller to apply.
+    ///
+    /// # Errors
+    /// Returns probe errors, invalid filters, unsupported pixel formats, and ffmpeg start
+    /// failures.
+    pub fn open_filtered<P: AsRef<Path>>(
+        launcher: &dyn Launcher,
+        input: P,
+        filters: Option<&FilterChain>,
+    ) -> Result<Self> {
         let info = probe(launcher, input.as_ref())?;
         let (bit_depth, chroma_sampling) = info.pixel_layout()?;
-        let frames = RawFrames::open(launcher, input.as_ref(), &info)?;
+        if let Some(chain) = filters {
+            chain.validate(info.width, info.height, chroma_sampling)?;
+        }
+        let crop = filters
+            .and_then(FilterChain::as_crop)
+            .map(|crop| {
+                cropped_size(info.width, info.height, crop).map(|(width, height)| CropWindow {
+                    left: crop.left,
+                    top: crop.top,
+                    width,
+                    height,
+                })
+            })
+            .transpose()?;
+        let (width, height) = crop.map_or((info.width, info.height), |c| (c.width, c.height));
+        let frames = RawFrames::open(launcher, input.as_ref(), &info, crop)?;
         Ok(Self {
             frames,
             video_details: VideoDetails {
-                width: info.width,
-                height: info.height,
+                width,
+                height,
                 bit_depth,
                 chroma_sampling,
                 frame_rate: info.frame_rate,
@@ -287,6 +317,58 @@ fn copy_decoded_plane_to_u8(
 
 #[cfg(test)]
 mod tests {
+    /// ffmpeg's crop gives the native crop's pixels, on a real 4:2:0 clip (needs ffmpeg).
+    #[test]
+    fn decoder_crop_matches_the_native_crop() {
+        use super::{BitstreamReader, Frame};
+        use crate::{
+            filters::{FilterChain, crop_frame},
+            tools::StdLauncher,
+        };
+        use video_resize::CropDimensions;
+        let clip = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/media/hevc_cfr8.denoised.mkv"
+        );
+        let crop = CropDimensions {
+            top: 2,
+            bottom: 6,
+            left: 10,
+            right: 4,
+        };
+        let Ok(mut full) = BitstreamReader::open(&StdLauncher, clip) else {
+            eprintln!("skipped: ffmpeg/ffprobe not available");
+            return;
+        };
+        // Two crops that sum to `crop`: the decoder gets their sum.
+        let chain = FilterChain::new("crop:top=2,left=10;crop:bottom=6,right=4").unwrap();
+        let mut cropped = BitstreamReader::open_filtered(&StdLauncher, clip, Some(&chain)).unwrap();
+        assert_eq!(
+            (
+                cropped.get_video_details().width,
+                cropped.get_video_details().height
+            ),
+            (114, 64)
+        );
+        let mut frames = 0;
+        while let Some(frame) = full.get_frame::<u8>().unwrap() {
+            let expected = crop_frame(&frame, crop).unwrap();
+            let actual = cropped
+                .get_frame::<u8>()
+                .unwrap()
+                .expect("same frame count");
+            for p in 0..3 {
+                let rows = |f: &Frame<u8>| -> Vec<Vec<u8>> {
+                    f.plane(p).unwrap().rows().map(<[u8]>::to_vec).collect()
+                };
+                assert_eq!(rows(&actual), rows(&expected), "frame {frames} plane {p}");
+            }
+            frames += 1;
+        }
+        assert!(cropped.get_frame::<u8>().unwrap().is_none());
+        assert!(frames > 0);
+    }
+
     use av1_grain::v_frame::{chroma::ChromaSubsampling, frame::FrameBuilder};
 
     use super::copy_decoded_plane_to_u8;

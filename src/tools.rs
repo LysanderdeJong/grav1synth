@@ -519,16 +519,27 @@ pub struct RawFrames {
 }
 
 impl RawFrames {
-    /// Decode the video stream of `input` at its own pixel format.
+    /// Decode the video stream of `input` at its own pixel format. With `crop`, ffmpeg cuts that
+    /// window out of each frame, so the pipe carries only the kept pixels.
     ///
     /// # Errors
     /// Returns an error when ffmpeg cannot be started.
-    pub fn open(launcher: &dyn Launcher, input: &Path, info: &MediaInfo) -> Result<Self> {
+    pub fn open(
+        launcher: &dyn Launcher,
+        input: &Path,
+        info: &MediaInfo,
+        crop: Option<CropWindow>,
+    ) -> Result<Self> {
+        let (width, height) = crop.map_or((info.width, info.height), |c| (c.width, c.height));
         let (bit_depth, sampling) = info.pixel_layout()?;
         let bytes = if bit_depth > 8 { 2 } else { 1 };
-        let (cw, ch) = chroma_size(sampling, info.width, info.height);
-        let frame_bytes = (info.width * info.height + 2 * cw * ch) * bytes;
+        let (cw, ch) = chroma_size(sampling, width, height);
+        let frame_bytes = (width * height + 2 * cw * ch) * bytes;
         let mut args = os(&["-nostdin", "-v", "error", "-xerror", "-i"], input);
+        let crop = crop.map(|c| format!("crop={width}:{height}:{}:{}:exact=1", c.left, c.top));
+        for arg in crop.iter().flat_map(|c| ["-vf", c.as_str()]) {
+            args.push(arg.into());
+        }
         for arg in [
             "-map",
             &format!("0:{}", info.video_index),
@@ -578,6 +589,15 @@ impl RawFrames {
         }
         Ok(false)
     }
+}
+
+/// The part of each frame [`RawFrames`] keeps: `width`x`height` pixels from (`left`, `top`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CropWindow {
+    pub left: usize,
+    pub top: usize,
+    pub width: usize,
+    pub height: usize,
 }
 
 /// Chroma plane size for `sampling` at `width`×`height`.
@@ -910,7 +930,7 @@ mod tests {
             ffmpeg: b"123456abc",
             ffmpeg_error: Some("Error while decoding stream #0:0"),
         };
-        let mut frames = RawFrames::open(&launcher, Path::new("x"), &info_2x2()).unwrap();
+        let mut frames = RawFrames::open(&launcher, Path::new("x"), &info_2x2(), None).unwrap();
         let mut buf = Vec::new();
         assert!(frames.next_frame(&mut buf).unwrap());
         assert_eq!(buf, b"123456");
@@ -925,7 +945,7 @@ mod tests {
             ffmpeg: b"1234",
             ffmpeg_error: None,
         };
-        let mut frames = RawFrames::open(&launcher, Path::new("x"), &info_2x2()).unwrap();
+        let mut frames = RawFrames::open(&launcher, Path::new("x"), &info_2x2(), None).unwrap();
         let error = frames.next_frame(&mut Vec::new()).unwrap_err();
         assert!(error.to_string().contains("middle of a frame"));
     }
