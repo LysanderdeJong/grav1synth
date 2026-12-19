@@ -13,7 +13,7 @@ use num_enum::TryFromPrimitive;
 use num_traits::{PrimInt, clamp};
 
 use super::{
-    BitstreamParser,
+    BitstreamParser, FrameClock, Shown,
     grain::{FilmGrainHeader, FilmGrainParams, film_grain_params},
     obu::ObuHeader,
     sequence::{ColorRange, SELECT_INTEGER_MV, SELECT_SCREEN_CONTENT_TOOLS},
@@ -191,8 +191,13 @@ impl<const WRITE: bool> BitstreamParser<WRITE> {
             } else {
                 let (input, show_existing_frame) = trace_bool(input, ctx, "show_existing_frame")?;
                 if show_existing_frame {
-                    let (input, _frame_to_show_map_idx) =
+                    let (input, frame_to_show_map_idx) =
                         trace_take_u8(input, ctx, 3, "frame_to_show_map_idx")?;
+                    self.last_shown = Some(Shown {
+                        order_hint: self.big_ref_order_hint[usize::from(frame_to_show_map_idx)],
+                        ts: packet_ts,
+                        frame: self.packet_frame,
+                    });
                     let input = if let Some(id_len) = id_len {
                         let (input, _display_frame_id) =
                             trace_take_u64(input, ctx, id_len, "display_frame_id")?;
@@ -301,6 +306,24 @@ impl<const WRITE: bool> BitstreamParser<WRITE> {
             };
             let (input, order_hint) =
                 trace_take_u64(input, ctx, sequence_header.order_hint_bits, "order_hint")?;
+            // The segment follows the frame's display time. A hidden frame travels in an earlier
+            // packet and is shown later via show_existing_frame, which copies these grain params.
+            let grain_ts = if show_frame {
+                self.last_shown = Some(Shown {
+                    order_hint,
+                    ts: packet_ts,
+                    frame: self.packet_frame,
+                });
+                packet_ts
+            } else {
+                display_ts(
+                    self.last_shown,
+                    &self.clock,
+                    order_hint,
+                    packet_ts,
+                    sequence_header.order_hint_bits,
+                )
+            };
             let (input, primary_ref_frame) = if frame_type.is_intra() || error_resilient_mode {
                 (input, PRIMARY_REF_NONE)
             } else {
@@ -618,9 +641,9 @@ impl<const WRITE: bool> BitstreamParser<WRITE> {
                         .incoming_grain_header
                         .as_mut()
                         .and_then(|segments| {
-                            let mut segment = segments.iter_mut().find(|seg| {
-                                seg.start_time <= packet_ts && packet_ts < seg.end_time
-                            });
+                            let mut segment = segments
+                                .iter_mut()
+                                .find(|seg| seg.start_time <= grain_ts && grain_ts < seg.end_time);
                             if let Some(segment) = segment.as_mut() {
                                 segment.grain_params.grain_seed = segment
                                     .grain_params
@@ -1715,6 +1738,38 @@ fn skip_mode_params<'a, 'b>(
     Ok((input, ()))
 }
 
+/// Grain time of a hidden frame with `order_hint`, carried in the packet at `packet_ts`: the
+/// frame shown last plus the frames between them in display order. On the frame-rate grid the
+/// time comes from `clock`, rounded once like a shown frame's. Off the grid (VFR) it is
+/// extrapolated from this packet's frame interval. Falls back to `packet_ts` without order hints
+/// or a previous shown frame.
+fn display_ts(
+    last_shown: Option<Shown>,
+    clock: &FrameClock,
+    order_hint: u64,
+    packet_ts: u64,
+    order_hint_bits: usize,
+) -> u64 {
+    let Some(shown) = last_shown else {
+        return packet_ts;
+    };
+    let dist = get_relative_dist(order_hint as i64, shown.order_hint as i64, order_hint_bits);
+    if dist <= 0 {
+        return packet_ts;
+    }
+    if let Some(ts) = shown.frame.and_then(|frame| clock.frame_ts(frame + dist)) {
+        return ts;
+    }
+    // ponytail: VFR only; the interval between two rounded times is approximate, which can
+    // shift a hidden frame across a boundary within a few 100ns ticks of it.
+    match packet_ts.checked_sub(shown.ts) {
+        Some(interval) if interval > 0 => shown
+            .ts
+            .saturating_add((dist as u64).saturating_mul(interval)),
+        _ => packet_ts,
+    }
+}
+
 /// Computes wrapped signed distance between two order hints.
 ///
 /// This matches AV1 modular arithmetic for picture order comparison.
@@ -2007,12 +2062,12 @@ mod tests {
     use super::{
         Dimensions, FrameType, REFS_PER_FRAME, WARPEDMODEL_PREC_BITS, cdef_params,
         compute_image_size, decode_signed_subexp_with_ref, decode_subexp,
-        decode_unsigned_subexp_with_ref, delta_lf_params, delta_q_params, frame_reference_mode,
-        frame_size, frame_size_with_refs, get_qindex, get_relative_dist, global_motion_params,
-        initialize_prev_gm_params, inverse_recenter, loop_filter_params, lr_params,
-        quantization_params, read_delta_q, read_interpolation_filter, read_tx_mode, render_size,
-        seg_feature_active_idx, segmentation_params, skip_mode_params, superres_params,
-        temporal_point_info, tile_info, tile_log2,
+        decode_unsigned_subexp_with_ref, delta_lf_params, delta_q_params, display_ts,
+        frame_reference_mode, frame_size, frame_size_with_refs, get_qindex, get_relative_dist,
+        global_motion_params, initialize_prev_gm_params, inverse_recenter, loop_filter_params,
+        lr_params, quantization_params, read_delta_q, read_interpolation_filter, read_tx_mode,
+        render_size, seg_feature_active_idx, segmentation_params, skip_mode_params,
+        superres_params, temporal_point_info, tile_info, tile_log2,
     };
 
     fn test_ctx(input: BitInput) -> TraceCtx {
@@ -3568,6 +3623,69 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    use crate::parser::{FrameClock, Shown};
+
+    fn shown(clock: &mut FrameClock, order_hint: u64, pts: i64) -> Shown {
+        let time = clock.time(pts);
+        Shown {
+            order_hint,
+            ts: time.ts,
+            frame: time.frame,
+        }
+    }
+
+    /// Millisecond pts of frame `n` at `fps` from `origin`, rounded like Matroska stores it.
+    fn ms_pts(origin: i64, n: i64, (num, den): (i64, i64)) -> i64 {
+        origin + (2 * n * 1000 * den + num) / (2 * num)
+    }
+
+    /// #439: a hidden frame gets exactly the time its later show_existing_frame packet maps
+    /// to, at frame rates whose frame times round unevenly in 100ns ticks, from a nonzero
+    /// origin. Before, extrapolating the rounded interval landed frame 12 at 24 fps two ticks
+    /// early (4,999,998 vs 5,000,000), in the previous segment.
+    #[test]
+    fn display_ts_matches_the_shown_frame_time() {
+        for fps in [(24, 1), (24_000, 1001), (30_000, 1001), (60, 1)] {
+            for origin in [0, 10_000] {
+                let mut clock = FrameClock::new((1, 1000), (fps.0 as u64, fps.1 as u64));
+                let _ = clock.time(ms_pts(origin, 0, fps));
+                for n in 0..120 {
+                    let last = shown(&mut clock, (n % 128) as u64, ms_pts(origin, n, fps));
+                    let packet_ts = clock.time(ms_pts(origin, n + 1, fps)).ts;
+                    for dist in 1..=16 {
+                        let hint = ((n + dist) % 128) as u64;
+                        let expected = clock.time(ms_pts(origin, n + dist, fps)).ts;
+                        assert_eq!(
+                            display_ts(Some(last), &clock, hint, packet_ts, 7),
+                            expected,
+                            "fps {fps:?} origin {origin} frame {n} + {dist}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut clock = FrameClock::new((1, 1000), (24, 1));
+        let _ = clock.time(0);
+        let last = shown(&mut clock, 8, 333);
+        assert_eq!(display_ts(Some(last), &clock, 12, 375, 7), 5_000_000);
+    }
+
+    #[test]
+    fn display_ts_falls_back_without_a_grid_or_history() {
+        let clock = FrameClock::new((0, 0), (0, 0));
+        // No previous shown frame, no order hints, or a frame not after it: packet time.
+        assert_eq!(display_ts(None, &clock, 16, 10, 7), 10);
+        let last = Shown {
+            order_hint: 120,
+            ts: 1200,
+            frame: None,
+        };
+        assert_eq!(display_ts(Some(last), &clock, 16, 1210, 0), 1210);
+        assert_eq!(display_ts(Some(last), &clock, 120, 1210, 7), 1210);
+        // Off the grid (VFR): extrapolated from this packet's interval; order hints wrap.
+        assert_eq!(display_ts(Some(last), &clock, 8, 1210, 7), 1360);
+    }
+
     // Group 22: get_relative_dist
     // -----------------------------------------------------------------------
 
@@ -3973,6 +4091,9 @@ mod tests {
             big_ref_order_hint: Default::default(),
             big_ref_valid: Default::default(),
             big_order_hints: Default::default(),
+            last_shown: None,
+            clock: crate::parser::FrameClock::new((0, 0), (0, 0)),
+            packet_frame: None,
             grain_headers: Vec::new(),
         }
     }

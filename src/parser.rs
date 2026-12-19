@@ -34,6 +34,12 @@ pub struct BitstreamParser<const WRITE: bool> {
     big_ref_order_hint: [u64; NUM_REF_FRAMES],
     big_ref_valid: [bool; NUM_REF_FRAMES],
     big_order_hints: [u64; RefType::Last as usize + REFS_PER_FRAME],
+    /// The frame shown last, to place hidden frames in display time (#439).
+    last_shown: Option<Shown>,
+    /// Maps pts to grain time; disabled unless set with [`Self::with_clock`].
+    clock: FrameClock,
+    /// Frame-grid index of the packet being rewritten, when its pts is on the grid.
+    packet_frame: Option<i64>,
     grain_headers: Vec<FilmGrainHeader>,
 }
 
@@ -52,6 +58,9 @@ impl<const WRITE: bool> Default for BitstreamParser<WRITE> {
             big_ref_order_hint: Default::default(),
             big_ref_valid: Default::default(),
             big_order_hints: Default::default(),
+            last_shown: None,
+            clock: FrameClock::new((0, 0), (0, 0)),
+            packet_frame: None,
             grain_headers: Vec::new(),
         }
     }
@@ -95,7 +104,7 @@ pub fn pts_to_grain_ts(pts: i64, (num, den): (u64, u64)) -> u64 {
 /// the one libaom picks. When a pts is within half a time-base unit of a frame time on the
 /// `frame_rate` grid (anchored at the first pts), the exact frame time is used. Other pts (VFR)
 /// are used as they are.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct FrameClock {
     time_base: (u64, u64),
     frame_rate: (u64, u64),
@@ -115,35 +124,105 @@ impl FrameClock {
 
     /// Grain table time (100ns units, rounded up) of the packet with `pts`.
     pub fn grain_ts(&mut self, pts: i64) -> u64 {
-        let ((tb_num, tb_den), (fps_num, fps_den)) = (self.time_base, self.frame_rate);
+        self.time(pts).ts
+    }
+
+    /// Grain table time of the packet with `pts`, and its frame index on the frame-rate grid
+    /// when the pts is within half a time-base unit of it.
+    pub fn time(&mut self, pts: i64) -> GrainTime {
         let start = *self.start.get_or_insert(pts);
-        if pts < 0 || tb_den == 0 || fps_num == 0 || fps_den == 0 {
-            return pts_to_grain_ts(pts, self.time_base);
+        let off_grid = GrainTime {
+            ts: pts_to_grain_ts(pts, self.time_base),
+            frame: None,
+        };
+        let Some(grid) = self.grid() else {
+            return off_grid;
+        };
+        if pts < 0 {
+            return off_grid;
         }
-        // Times in units of 1 / (tb_den * fps_num) seconds.
+        let time = i128::from(pts) * grid.tick;
+        let origin = i128::from(start) * grid.tick;
+        let index = (2 * (time - origin) + grid.frame).div_euclid(2 * grid.frame);
+        let on_grid = origin + index * grid.frame;
+        if 2 * (time - on_grid).abs() <= grid.tick {
+            GrainTime {
+                ts: grid.ticks(on_grid),
+                frame: i64::try_from(index).ok(),
+            }
+        } else {
+            GrainTime {
+                ts: grid.ticks(time),
+                frame: None,
+            }
+        }
+    }
+
+    /// Grain table time of frame `index` on the grid anchored at the first pts: the time
+    /// [`Self::time`] gives a pts on that frame. `None` before the first pts or without a
+    /// frame rate.
+    #[must_use]
+    pub fn frame_ts(&self, index: i64) -> Option<u64> {
+        let grid = self.grid()?;
+        let origin = i128::from(self.start?) * grid.tick;
+        Some(grid.ticks(origin + i128::from(index) * grid.frame))
+    }
+
+    fn grid(&self) -> Option<Grid> {
+        let ((tb_num, tb_den), (fps_num, fps_den)) = (self.time_base, self.frame_rate);
+        if tb_den == 0 || fps_num == 0 || fps_den == 0 {
+            return None;
+        }
         let (tb_num, tb_den, fps_num, fps_den) = (
             i128::from(tb_num),
             i128::from(tb_den),
             i128::from(fps_num),
             i128::from(fps_den),
         );
-        let time = i128::from(pts) * tb_num * fps_num;
-        let origin = i128::from(start) * tb_num * fps_num;
-        let frame = fps_den * tb_den;
-        let index = (2 * (time - origin) + frame).div_euclid(2 * frame);
-        let on_grid = origin + index * frame;
-        let time = if 2 * (time - on_grid).abs() <= tb_num * fps_num {
-            on_grid
-        } else {
-            time
-        };
+        Some(Grid {
+            tick: tb_num * fps_num,
+            frame: fps_den * tb_den,
+            unit: tb_den * fps_num,
+        })
+    }
+}
+
+/// Times in units of 1 / (time-base den x fps num) seconds.
+struct Grid {
+    /// One time-base unit.
+    tick: i128,
+    /// One frame.
+    frame: i128,
+    /// One second.
+    unit: i128,
+}
+
+impl Grid {
+    /// 100ns ticks, rounded up; 0 for times at or before 0.
+    fn ticks(&self, time: i128) -> u64 {
         if time <= 0 {
             return 0;
         }
-        let unit = tb_den * fps_num;
-        let ticks = (time * 10_000_000 + unit - 1) / unit;
+        let ticks = (time * 10_000_000 + self.unit - 1) / self.unit;
         u64::try_from(ticks).unwrap_or(u64::MAX)
     }
+}
+
+/// A packet's grain table time and its frame-grid index (see [`FrameClock::time`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrainTime {
+    /// 100ns units.
+    pub ts: u64,
+    /// Frame index from the first pts; `None` off the grid (VFR) or without a frame rate.
+    pub frame: Option<i64>,
+}
+
+/// The frame shown last: its order hint, grain time and frame-grid index.
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    order_hint: u64,
+    ts: u64,
+    frame: Option<i64>,
 }
 
 impl<const WRITE: bool> BitstreamParser<WRITE> {
@@ -255,6 +334,33 @@ impl<const WRITE: bool> BitstreamParser<WRITE> {
     /// # Panics
     /// Panics when `WRITE` is false.
     pub fn modify_packet(&mut self, data: &[u8], packet_ts: u64) -> Result<Vec<u8>> {
+        self.packet_frame = None;
+        self.rewrite(data, packet_ts)
+    }
+
+    /// Like [`Self::modify_packet`], timed from the packet's `pts` by the clock given to
+    /// [`Self::with_clock`]. Hidden frames are then placed on the same frame grid as shown
+    /// ones (#439).
+    ///
+    /// # Errors
+    /// Returns parse errors.
+    ///
+    /// # Panics
+    /// Panics when `WRITE` is false.
+    pub fn modify_packet_at(&mut self, data: &[u8], pts: i64) -> Result<Vec<u8>> {
+        let time = self.clock.time(pts);
+        self.packet_frame = time.frame;
+        self.rewrite(data, time.ts)
+    }
+
+    /// Times packets for [`Self::modify_packet_at`].
+    #[must_use]
+    pub const fn with_clock(mut self, clock: FrameClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn rewrite(&mut self, data: &[u8], packet_ts: u64) -> Result<Vec<u8>> {
         assert!(
             WRITE,
             "Can only modify headers if the WRITE generic is true"
@@ -292,6 +398,9 @@ impl<const WRITE: bool> BitstreamParser<WRITE> {
             big_ref_order_hint: self.big_ref_order_hint,
             big_ref_valid: self.big_ref_valid,
             big_order_hints: self.big_order_hints,
+            last_shown: self.last_shown,
+            clock: self.clock,
+            packet_frame: self.packet_frame,
             ..BitstreamParser::default()
         };
         let mut input = data;

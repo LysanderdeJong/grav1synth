@@ -525,6 +525,9 @@ mod tests {
             big_ref_order_hint: Default::default(),
             big_ref_valid: Default::default(),
             big_order_hints: Default::default(),
+            last_shown: None,
+            clock: crate::parser::FrameClock::new((0, 0), (0, 0)),
+            packet_frame: None,
             grain_headers: Vec::new(),
         }
     }
