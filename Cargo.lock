@@ -91,7 +91,7 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 [[package]]
 name = "av1-grain"
 version = "0.5.0"
-source = "git+https://github.com/LysanderdeJong/av1-grain.git?rev=29c5869b312bf8f2b47ade76d6760f49609d2685#29c5869b312bf8f2b47ade76d6760f49609d2685"
+source = "git+https://github.com/LysanderdeJong/av1-grain.git?rev=8ffec0443d02c07dd20ea5e3c3b92bfd9e1573ea#8ffec0443d02c07dd20ea5e3c3b92bfd9e1573ea"
 dependencies = [
  "anyhow",
  "arrayvec",
